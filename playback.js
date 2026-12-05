@@ -80,9 +80,6 @@ async function prepareProps(wall) {
     return;
   }
 
-  state.propTypes = {};
-  for (const { name, def } of defs) state.propTypes[name] = def.type;
-
   const defaults = defaultValues(defs);
   const saved = (await readAllProps())[wall.id] || {};
   const values = { ...defaults, ...saved, ...pending };
@@ -175,10 +172,6 @@ function hideAll() {
 
 function stopAll() {
   vid.pause();
-  if (state.mediaUrl) {
-    URL.revokeObjectURL(state.mediaUrl);
-    state.mediaUrl = null;
-  }
   hideAll();
 
   if (webFrame.getAttribute("src") && webFrame.getAttribute("src") !== "about:blank") webFrame.src = "about:blank";
@@ -615,7 +608,6 @@ window.addEventListener("message", (event) => {
     notice(`壁纸加载失败：${data.msg}`);
   }
   if (data.__weWeb) {
-    state.webInfo = data.__weWeb;
     if (data.__weWeb.kind === "ready") pendingWeb?.resolve();
     if (data.__weWeb.kind === "error") pendingWeb?.reject(new Error(data.__weWeb.msg || "网页壁纸加载失败"));
 
@@ -872,7 +864,8 @@ async function startBridge() {
   source.onopen = () => {
     if (!bridge.alive) {
       bridge.alive = true;
-      notice("已接入 media-bridge 系统音频");
+      // 连上是常态，别每次开新标签页都弹提示；面板的 #bridgeState 已经显示状态
+      console.info("[audio] media-bridge 已接入");
     }
   };
 }

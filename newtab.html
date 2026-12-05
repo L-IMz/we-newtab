@@ -39,11 +39,12 @@
 
     <section>
       <h2>壁纸目录</h2>
-      <p class="hint">选择 Wallpaper Engine 的 <code>projects</code> 或 Steam 的
-        <code>steamapps\workshop\content\431960</code> 目录。可添加多个。</p>
+      <p class="hint">不用手动选目录：装好辅助程序后会自动扫描 Steam 工坊
+        <code>steamapps\workshop\content\431960</code>、Wallpaper Engine 的
+        <code>projects</code>，以及各盘符下的常见安装位置。</p>
       <div id="roots"></div>
       <div class="row">
-        <button id="addRoot" class="primary">添加目录…</button>
+        <button id="installTutorial">安装教程</button>
         <button id="rescan">重新扫描</button>
         <button id="openWorkshop" class="with-icon"><svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true"><path d="M6 3.5h6.5V10M12.5 3.5L4 12" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg>在 Steam 中浏览工坊</button>
       </div>
@@ -284,15 +285,48 @@
       </div>
       <p class="hint" id="gpuMsg"></p>
       <div id="gpuInstall" hidden>
-        <p class="hint">切换显卡偏好需要一次性的本地辅助程序——浏览器没有提供修改该设置的 API。</p>
+        <p class="hint">这个本地辅助程序不只是为了显卡偏好：<b>扫描壁纸目录、读封面、网页壁纸</b>
+          也全靠它——浏览器的网页接口既读不到本地文件夹，也改不了显卡设置。装一次长期有效。</p>
         <div class="row">
-          <button id="gpuDownload">下载安装脚本</button>
+          <button id="gpuDownload" class="primary">下载安装脚本</button>
           <button id="gpuRetry">已安装，重试</button>
         </div>
       </div>
     </section>
 
 </aside>
+
+<dialog id="installModal" class="modal" aria-labelledby="installModalTitle">
+  <div class="modalCard">
+    <button id="installModalClose" class="modalClose" title="关闭" aria-label="关闭">
+      <svg viewBox="0 0 16 16" width="15" height="15" aria-hidden="true">
+        <path d="M4.5 4.5l7 7M11.5 4.5l-7 7" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/>
+      </svg>
+    </button>
+    <h2 id="installModalTitle">装一次辅助程序，壁纸才能扫到</h2>
+    <p class="hint">扫盘、封面、网页壁纸、显卡偏好都靠这个本地宿主。浏览器没有读取本地目录的接口，只能借它。
+      它只写 <code>HKCU</code> 下的注册表，不装服务、不需要管理员权限。</p>
+    <ol class="steps">
+      <li>在设置面板最下面的<b>显卡</b>区点<b>下载安装脚本</b>，浏览器会把三个文件存到
+        <code>下载\we-newtab-gpu</code>：<code>install.ps1</code>、<code>uninstall.ps1</code> 和
+        <code>WeGpuHost.cs</code>。<b>三个文件必须在同一目录</b>，缺一个编译会失败。</li>
+      <li>打开那个文件夹，在空白处右键 →「在终端中打开」；或按住 Shift 右键 →「在此处打开 PowerShell 窗口」。</li>
+      <li>粘贴这行命令回车（<code>-ExecutionPolicy Bypass</code> 只是绕开一次性的执行策略限制）：
+        <code class="cmd">powershell -ExecutionPolicy Bypass -File .\install.ps1</code>
+        如果报 <code>CS0016</code> 或「另一个程序正在使用此文件」，说明浏览器还开着、
+        <code>WeGpuHost.exe</code> 正锁着文件——先<b>完全退出浏览器</b>再重跑一遍。</li>
+      <li>看到「安装完成」就好了。它用系统自带的 .NET 编译器生成
+        <code>%LOCALAPPDATA%\WeNewTab\WeGpuHost.exe</code>，并把 Edge / Chrome / Brave / Chromium 一起注册。</li>
+      <li>回到面板点<b>已安装，重试</b>，再点<b>重新扫描</b>。Steam 工坊和 Wallpaper Engine 的
+        <code>projects</code> 会被自动扫到，不用手动添加目录。</li>
+    </ol>
+    <p class="hint">卸载：在同一目录运行
+      <code class="cmd">powershell -ExecutionPolicy Bypass -File .\uninstall.ps1</code></p>
+    <div class="row">
+      <button id="installModalDone" class="primary">知道了</button>
+    </div>
+  </div>
+</dialog>
 
 <script src="core.js"></script>
 <script src="props.js"></script>

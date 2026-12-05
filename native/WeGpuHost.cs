@@ -469,7 +469,12 @@ internal static class Program
             }
         }
         catch { }
-        foreach (var root in SteamRoots()) if (!list.Contains(root)) list.Add(root);
+        var steam = SteamRoots();
+        foreach (var root in steam) if (!list.Contains(root)) list.Add(root);
+        // 盘符兜底按需触发：Steam 一个库都没找到（便携安装）或用户点了「重新扫描」才扫盘，
+        // 否则只用 24h 缓存，避免每次开新标签页都去枚举目录。
+        var allowScan = _forceAutoRoots || steam.Count == 0;
+        foreach (var root in LoadAutoRoots(_forceAutoRoots, allowScan)) if (!list.Contains(root)) list.Add(root);
         _rootsCache = list;
         _rootsAt = DateTime.UtcNow;
         return list;
@@ -519,6 +524,124 @@ internal static class Program
             if (Directory.Exists(projects) && !roots.Contains(projects)) roots.Add(projects);
         }
         return roots;
+    }
+
+    // ---------- 盘符级兜底扫描 ----------
+    // 不做整盘递归（大容量盘要几分钟），只在每个盘根往下两层找这些常见形态：
+    //   D:\SteamLibrary\steamapps\workshop\content\431960
+    //   D:\Games\Steam\steamapps\workshop\content\431960
+    //   D:\Wallpaper Engine\projects
+    private static readonly string[] RootShapes =
+    {
+        @"steamapps\workshop\content\431960",
+        @"steamapps\common\wallpaper_engine\projects",
+        @"wallpaper_engine\projects",
+    };
+
+    private static readonly string[] SkipDirs =
+    {
+        "windows", "$recycle.bin", "system volume information", "recovery",
+        "perflogs", "config.msi", "msocache", "program files", "program files (x86)",
+        "programdata", "appdata", "node_modules", ".git", "windows.old", "users",
+    };
+
+    private static bool SkipDir(string path)
+    {
+        string name;
+        try { name = Path.GetFileName(path).ToLowerInvariant(); } catch { return true; }
+        return Array.IndexOf(SkipDirs, name) >= 0;
+    }
+
+    private static void ProbeRootShapes(List<string> found, string baseDir)
+    {
+        foreach (var shape in RootShapes)
+        {
+            string candidate;
+            try { candidate = Path.GetFullPath(Path.Combine(baseDir, shape)); }
+            catch { continue; }
+            try
+            {
+                if (Directory.Exists(candidate) && !found.Contains(candidate)) found.Add(candidate);
+            }
+            catch { }
+        }
+    }
+
+    private static List<string> ScanDrivesForRoots()
+    {
+        var found = new List<string>();
+        DriveInfo[] drives;
+        try { drives = DriveInfo.GetDrives(); } catch { return found; }
+        var visited = 0;
+        const int MaxDirs = 8000;   // 兜底上限：目录特别多时别把新标签页卡住
+        foreach (var drive in drives)
+        {
+            if (visited >= MaxDirs) break;
+            try
+            {
+                if (!drive.IsReady) continue;
+                var type = drive.DriveType;
+                if (type != DriveType.Fixed && type != DriveType.Removable) continue;
+            }
+            catch { continue; }
+
+            var root = drive.RootDirectory.FullName;
+            ProbeRootShapes(found, root);
+
+            string[] level1;
+            try { level1 = Directory.GetDirectories(root); } catch { continue; }
+            foreach (var dir1 in level1)
+            {
+                if (visited++ >= MaxDirs) break;
+                if (SkipDir(dir1)) continue;
+                ProbeRootShapes(found, dir1);
+                string[] level2;
+                try { level2 = Directory.GetDirectories(dir1); } catch { continue; }
+                foreach (var dir2 in level2)
+                {
+                    if (visited++ >= MaxDirs) break;
+                    if (SkipDir(dir2)) continue;
+                    ProbeRootShapes(found, dir2);
+                }
+            }
+        }
+        return found;
+    }
+
+    private static string AutoRootsFile() { return Path.Combine(DataDir(), "auto-roots.json"); }
+
+    private static List<string> _autoRoots;
+    private static bool _forceAutoRoots;
+
+    private static bool TryReadAutoRoots(string file, out List<string> cached)
+    {
+        cached = null;
+        try
+        {
+            if (!File.Exists(file)) return false;
+            if ((DateTime.UtcNow - File.GetLastWriteTimeUtc(file)).TotalHours >= 24) return false;
+            var loaded = new JavaScriptSerializer().Deserialize<List<string>>(File.ReadAllText(file, Encoding.UTF8));
+            if (loaded == null) return false;
+            cached = loaded;
+            return true;
+        }
+        catch { return false; }
+    }
+
+    // 结果落盘缓存 24 小时；allowScan=false 时只读缓存，读不到就返回空
+    private static List<string> LoadAutoRoots(bool force, bool allowScan)
+    {
+        if (!force && _autoRoots != null) return _autoRoots;
+        var file = AutoRootsFile();
+        if (!force)
+        {
+            List<string> cached;
+            if (TryReadAutoRoots(file, out cached)) return (_autoRoots = cached);
+            if (!allowScan) return (_autoRoots = new List<string>());
+        }
+        var scanned = ScanDrivesForRoots();
+        try { File.WriteAllText(file, new JavaScriptSerializer().Serialize(scanned), new UTF8Encoding(false)); } catch { }
+        return (_autoRoots = scanned);
     }
 
 
@@ -574,13 +697,120 @@ internal static class Program
         }
     }
 
-    private static object ScanWalls()
+    private static string ScanCacheFile() { return Path.Combine(DataDir(), "scan-cache.json"); }
+    private const int ScanCacheVersion = 1;
+    private const int ScanCacheHours = 24;
+
+    // 根目录指纹：根列表 + 每个根自身的修改时间。新增/删除壁纸会动父目录 mtime，
+    // 所以这个签名变了就说明需要重扫，没变就直接吃快照。
+    private static string RootsSignature(List<string> roots)
+    {
+        var sb = new StringBuilder();
+        foreach (var root in roots)
+        {
+            sb.Append(root).Append('|');
+            try { sb.Append(Directory.GetLastWriteTimeUtc(root).Ticks); }
+            catch { sb.Append('0'); }
+            sb.Append(';');
+        }
+        return sb.ToString();
+    }
+
+    private static void SaveWallMap(Dictionary<string, string> map)
+    {
+        try
+        {
+            File.WriteAllText(WallMapFile(), new JavaScriptSerializer().Serialize(map), new UTF8Encoding(false));
+            _wallMap = map;
+            _wallMapAt = DateTime.UtcNow;
+        }
+        catch { }
+    }
+
+    // 读快照；版本或指纹不符、超过 24 小时就返回 null
+    private static List<Dictionary<string, object>> ReadScanCache(string sig)
+    {
+        try
+        {
+            var file = ScanCacheFile();
+            if (!File.Exists(file)) return null;
+            if ((DateTime.UtcNow - File.GetLastWriteTimeUtc(file)).TotalHours >= ScanCacheHours) return null;
+
+            var serializer = new JavaScriptSerializer();
+            var cached = serializer.Deserialize<Dictionary<string, object>>(File.ReadAllText(file, Encoding.UTF8));
+            if (cached == null) return null;
+            if (!cached.ContainsKey("version") || Convert.ToInt32(cached["version"]) != ScanCacheVersion) return null;
+            if ((cached.ContainsKey("sig") ? Convert.ToString(cached["sig"]) : "") != sig) return null;
+
+            var raw = cached.ContainsKey("entries") ? cached["entries"] as System.Collections.ArrayList : null;
+            if (raw == null) return null;
+
+            var entries = new List<Dictionary<string, object>>();
+            var map = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            foreach (var item in raw)
+            {
+                var entry = item as Dictionary<string, object>;
+                if (entry == null) continue;
+                entries.Add(entry);
+                var id = entry.ContainsKey("hostId") ? Convert.ToString(entry["hostId"]) : null;
+                var dir = entry.ContainsKey("dir") ? Convert.ToString(entry["dir"]) : null;
+                if (!string.IsNullOrEmpty(id) && !string.IsNullOrEmpty(dir)) map[id] = dir;
+            }
+            // 命中快照也要把 wall-map 落一遍：/asset 和 /thumb 靠它解析 id → 目录
+            if (map.Count > 0) SaveWallMap(map);
+            return entries;
+        }
+        catch { return null; }
+    }
+
+    private static void WriteScanCache(string sig, List<Dictionary<string, object>> entries)
+    {
+        try
+        {
+            var payload = new Dictionary<string, object>
+            {
+                { "version", ScanCacheVersion },
+                { "sig", sig },
+                { "entries", entries },
+            };
+            File.WriteAllText(ScanCacheFile(), new JavaScriptSerializer().Serialize(payload), new UTF8Encoding(false));
+        }
+        catch { }
+    }
+
+    private static object ScanResponse(List<Dictionary<string, object>> entries, List<string> roots, int started, bool cached)
+    {
+        var list = new List<object>();
+        foreach (var e in entries) list.Add(e);
+        var rootList = new List<object>();
+        foreach (var root in roots) rootList.Add(root);
+        return new Dictionary<string, object>
+        {
+            { "ok", true },
+            { "count", entries.Count },
+            { "cached", cached },
+            { "ms", Environment.TickCount - started },
+            { "roots", rootList },
+            { "entries", list },
+        };
+    }
+
+    private static object ScanWalls(bool force)
     {
         var started = Environment.TickCount;
+        var roots = LoadRoots();
+        var sig = RootsSignature(roots);
+
+        if (!force)
+        {
+            var cachedEntries = ReadScanCache(sig);
+            if (cachedEntries != null) return ScanResponse(cachedEntries, roots, started, true);
+        }
+
         var entries = new List<Dictionary<string, object>>();
         var map = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
         var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-        foreach (var root in LoadRoots())
+        foreach (var root in roots)
         {
             if (!Directory.Exists(root)) continue;
             var candidates = new List<string>();
@@ -623,26 +853,9 @@ internal static class Program
                 });
             }
         }
-        try
-        {
-            var serializer = new JavaScriptSerializer();
-            File.WriteAllText(WallMapFile(), serializer.Serialize(map), new UTF8Encoding(false));
-            _wallMap = map;
-            _wallMapAt = DateTime.UtcNow;
-        }
-        catch { }
-        var list = new List<object>();
-        foreach (var e in entries) list.Add(e);
-        var rootList = new List<object>();
-        foreach (var root in LoadRoots()) rootList.Add(root);
-        return new Dictionary<string, object>
-        {
-            { "ok", true },
-            { "count", entries.Count },
-            { "ms", Environment.TickCount - started },
-            { "roots", rootList },
-            { "entries", list },
-        };
+        SaveWallMap(map);
+        WriteScanCache(sig, entries);
+        return ScanResponse(entries, roots, started, false);
     }
 
     private static string ThumbDir()
@@ -1531,7 +1744,9 @@ internal static class Program
 
             if (cmd == "wall-scan")
             {
-                WriteMessage(serializer.Serialize(ScanWalls()));
+                // force=true（用户点了「重新扫描」）时重扫盘符并丢弃快照，否则直接吃缓存
+                _forceAutoRoots = request.ContainsKey("force") && Convert.ToBoolean(request["force"]);
+                WriteMessage(serializer.Serialize(ScanWalls(_forceAutoRoots)));
                 continue;
             }
 

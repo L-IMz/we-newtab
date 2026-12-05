@@ -45,16 +45,24 @@ async function main() {
     const resume = async () => {
       if (document.hidden) return;
       document.removeEventListener("visibilitychange", resume);
-      await rescan();
+      await primeWallsFromCache();
+      renderRoots();
       await restoreLastWall();
+      await rescan();
+      renderRoots();
+      await maybeShowInstallTutorial();
     };
     document.addEventListener("visibilitychange", resume);
     return;
   }
 
-  await rescan();
+  // 先用缓存把壁纸和列表点亮，再去扫描校验，避免每次开新标签页都空等一轮
+  await primeWallsFromCache();
   renderRoots();
   await restoreLastWall();
+  await rescan();
+  renderRoots();
+  await maybeShowInstallTutorial();
 }
 
 main().catch(reportError);

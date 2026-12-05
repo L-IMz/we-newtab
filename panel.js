@@ -19,6 +19,7 @@ function setPanelOpen(open) {
 
 let statusTimer = 0;
 
+// 底部 2 秒 toast：所有即时反馈都走这里
 function status(text) {
   const el = $("status");
   el.textContent = text;
@@ -27,11 +28,66 @@ function status(text) {
   statusTimer = setTimeout(() => (el.hidden = true), 2000);
 }
 
+// 语义化的别名：调试/后台类提示也从这里冒个泡，而不是静默丢弃
 function notice(text) {
+  status(text);
 }
 
 function reportError(error) {
   console.error("[error]", error?.message || error);
+}
+
+const INSTALL_TUTORIAL_KEY = "installTutorialSeen";
+
+// <dialog> 自带顶层、焦点陷阱和 Esc 关闭，进出场交给 CSS 的 @starting-style，
+// 这里只管开关，不再手搓 hidden / 过渡计时。
+function openInstallModal() {
+  const modal = $("installModal");
+  if (!modal || modal.open) return;
+  modal.showModal();
+}
+
+function closeInstallModal() {
+  const modal = $("installModal");
+  if (!modal || !modal.open) return;
+  modal.close();
+}
+
+async function markInstallTutorialSeen() {
+  try {
+    await chrome.storage.local.set({ [INSTALL_TUTORIAL_KEY]: true });
+  } catch {
+
+  }
+}
+
+function bindInstallModal() {
+  const modal = $("installModal");
+  if (!modal) return;
+  $("installTutorial").addEventListener("click", () => openInstallModal());
+  $("installModalClose").addEventListener("click", () => closeInstallModal());
+  $("installModalDone").addEventListener("click", () => closeInstallModal());
+  // 点遮罩空白处：<dialog> 的空白区域事件目标就是 dialog 本身
+  modal.addEventListener("click", (event) => {
+    if (event.target === modal) closeInstallModal();
+  });
+  // 不论点按钮、点遮罩还是按 Esc（cancel → close），都在这里统一记一次
+  modal.addEventListener("close", () => {
+    markInstallTutorialSeen();
+  });
+}
+
+// 首次安装：一张壁纸都扫不到、且还没看过教程时，弹一次居中教程。
+// 能扫到壁纸就完全不打扰，也不写标记——将来真扫不到了还有机会提示一次。
+async function maybeShowInstallTutorial() {
+  if (state.walls.length) return;
+  let seen = false;
+  try {
+    seen = !!(await chrome.storage.local.get(INSTALL_TUTORIAL_KEY))[INSTALL_TUTORIAL_KEY];
+  } catch {
+
+  }
+  if (!seen) openInstallModal();
 }
 
 function renderRoots() {
@@ -276,16 +332,8 @@ function bindPanel() {
   bindGpu();
   bindRatingFilter();
   bindPropsCollapse();
+  bindInstallModal();
   for (const args of COLLAPSES) bindCollapse(...args);
-
-  $("addRoot").addEventListener("click", async () => {
-    const path = prompt("输入壁纸根目录绝对路径（Steam 库或 WE projects 上级目录）");
-    if (!path) return;
-    const res = await nativeRequest({ cmd: "add-root", path });
-    if (!res || !res.ok) return notice(res && res.error ? res.error : "添加失败");
-    notice(`已添加目录：${res.path}`);
-    await rescan(true);
-  });
 }
 
 let idleTimer = 0;

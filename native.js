@@ -1,22 +1,43 @@
-/* 原生宿主桥：显卡偏好、本地网页服务、media-bridge 生命周期。 */
+/*
+ * 原生宿主桥（com.we.newtab.gpu）。
+ * 宿主是唯一的本地能力来源：扫盘、封面与静态资源 http 源、显卡偏好、media-bridge 生命周期。
+ * 每条命令都是「连上 → 发一条 JSON → 收一条 JSON → 断开」，一次约 300–500ms，
+ * 所以能用缓存就别调（见 library.js 的 wallsCache）。
+ */
 "use strict";
 
 let webPortAt = 0;
+let webPortPending = null;
+let webPortFailedAt = 0;
 
 async function ensureWebService(force) {
   if (!force && state.webPort && Date.now() - webPortAt < 30000) return state.webPort;
-  try {
-    const res = await nativeRequest({ cmd: "web-serve", roots: [] });
-    if (res && res.ok && res.port) {
-      state.webPort = res.port;
-      webPortAt = Date.now();
-      return res.port;
-    }
-  } catch {
+  // 宿主没装时别让每张封面各起一个进程，失败后冷却 10 秒
+  if (!force && !state.webPort && Date.now() - webPortFailedAt < 10000) return 0;
+  // 并发调用共享同一次原生请求：渲染封面时每张卡片都会来要端口，
+  // 不合并就会各起一个宿主进程（每次约 350ms）
+  if (webPortPending) return webPortPending;
+  const task = (async () => {
+    try {
+      const res = await nativeRequest({ cmd: "web-serve" });
+      if (res && res.ok && res.port) {
+        state.webPort = res.port;
+        webPortAt = Date.now();
+        return res.port;
+      }
+    } catch {
 
+    }
+    state.webPort = 0;
+    webPortFailedAt = Date.now();
+    return 0;
+  })();
+  webPortPending = task;
+  try {
+    return await task;
+  } finally {
+    if (webPortPending === task) webPortPending = null;
   }
-  state.webPort = 0;
-  return 0;
 }
 
 const GPU_HOST = "com.we.newtab.gpu";
@@ -100,13 +121,11 @@ async function refreshGpu(keepMessage) {
     const res = await nativeRequest({ cmd: "status" });
     const browser = (res.browsers || [])[0];
     const pref = browser ? Number(browser.pref) : 0;
-    state.gpuPref = pref;
     applyGpuSelection(pref);
     $("gpuState").textContent = pref === 2 ? "独显" : pref === 1 ? "核显" : "自动";
     $("gpuInstall").hidden = true;
     if (!keepMessage) $("gpuMsg").textContent = "";
   } catch (error) {
-    state.gpuPref = null;
     applyGpuSelection(-1);
     $("gpuState").textContent = "未安装";
     $("gpuInstall").hidden = false;
@@ -114,6 +133,7 @@ async function refreshGpu(keepMessage) {
   }
 }
 
+// 写入显卡偏好：改的是 HKCU\Software\Microsoft\DirectX\UserGpuPreferences，重启浏览器才生效
 async function setGpu(pref) {
   try {
     const res = await nativeRequest({ cmd: "set", pref });
@@ -121,7 +141,6 @@ async function setGpu(pref) {
       $("gpuMsg").textContent = res.error || "写入失败";
       return;
     }
-    state.gpuPref = pref;
     applyGpuSelection(pref);
     $("gpuState").textContent = pref === 2 ? "独显" : pref === 1 ? "核显" : "自动";
     $("gpuMsg").textContent = "已写入系统设置，完全退出并重新打开浏览器后生效。";
@@ -132,19 +151,68 @@ async function setGpu(pref) {
   }
 }
 
+const INSTALLER_FILES = ["install.ps1", "uninstall.ps1", "WeGpuHost.cs"];
+
+// 等单个下载真正落盘再返回：downloads.download 只保证「开始下载」，
+// 中途失败（磁盘满、被拦、路径冲突）不会抛错，只能靠状态变化判定。
+function waitDownloadDone(id) {
+  return new Promise((resolve) => {
+    let settled = false;
+    const finish = (ok, reason) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      chrome.downloads.onChanged.removeListener(onChanged);
+      resolve({ ok, reason: reason || "" });
+    };
+    const onChanged = (delta) => {
+      if (delta.id !== id) return;
+      const state = delta.state && delta.state.current;
+      if (state === "complete") finish(true);
+      else if (state === "interrupted") finish(false, (delta.error && delta.error.current) || "被中断");
+    };
+    const timer = setTimeout(() => finish(false, "超时"), 20000);
+    chrome.downloads.onChanged.addListener(onChanged);
+    // 极快的下载可能在挂上监听前就完成了，补查一次
+    chrome.downloads.search({ id }, (items) => {
+      const item = items && items[0];
+      if (!item) return;
+      if (item.state === "complete") finish(true);
+      else if (item.state === "interrupted") finish(false, item.error || "被中断");
+    });
+  });
+}
+
 async function downloadInstaller() {
-  try {
-    for (const name of ["install.ps1", "WeGpuHost.cs"]) {
-      await chrome.downloads.download({
+  const failed = [];
+  for (let i = 0; i < INSTALLER_FILES.length; i++) {
+    const name = INSTALLER_FILES[i];
+    status(`下载中 ${i + 1}/${INSTALLER_FILES.length}…`);
+    try {
+      const id = await chrome.downloads.download({
         url: chrome.runtime.getURL(`native/${name}`),
         filename: `we-newtab-gpu/${name}`,
         conflictAction: "overwrite",
       });
+      const done = await waitDownloadDone(id);
+      // 单个文件失败不影响后面两个继续下
+      if (!done.ok) {
+        console.warn("[download]", name, done.reason || "未完成");
+        failed.push(name);
+      }
+    } catch (error) {
+      console.warn("[download]", name, error?.message || error);
+      failed.push(name);
     }
-    notice("已下载到「下载/we-newtab-gpu」：右键 install.ps1 → 使用 PowerShell 运行");
-  } catch (error) {
-    notice(`下载失败：${error.message || error}`);
   }
+
+  if (failed.length) {
+    status(`没下完：${failed.join("、")}`);
+    $("gpuMsg").textContent = "有文件没下载成功，再点一次「下载安装脚本」。";
+    return;
+  }
+  status("下好了");
+  $("gpuMsg").textContent = "已经存到「下载\\we-newtab-gpu」，进去跑 install.ps1 就行。";
 }
 
 function bindGpu() {
@@ -189,9 +257,10 @@ async function bridgePortScan() {
   }
 }
 
-async function scanWalls() {
+// 宿主侧壁纸扫描（Steam 库 + 盘符兜底），失败返回 null
+async function scanWalls(force) {
   try {
-    const res = await nativeRequest({ cmd: "wall-scan" });
+    const res = await nativeRequest({ cmd: "wall-scan", force: !!force });
     return res && res.ok ? res : null;
   } catch {
     return null;

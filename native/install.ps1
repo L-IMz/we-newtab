@@ -30,8 +30,12 @@ if (-not $csc) {
 }
 
 & $csc /nologo /target:exe /out:"$exePath" /r:System.Web.Extensions.dll "$source"
-if (-not (Test-Path $exePath)) {
-  Write-Error '编译失败。'
+# 必须看 csc 的退出码：旧 exe 还在时编译失败但仍能 Test-Path 通过，会误报「安装完成」
+if ($LASTEXITCODE -ne 0 -or -not (Test-Path $exePath)) {
+  Write-Host ''
+  Write-Host '编译失败。' -ForegroundColor Red
+  Write-Host '  最常见的原因：WeGpuHost.exe 正在运行（浏览器还开着扩展），文件被锁住。' -ForegroundColor Yellow
+  Write-Host '  处理办法：完全退出浏览器后重跑本脚本；或先结束 WeGpuHost.exe 再试。' -ForegroundColor Yellow
   exit 1
 }
 

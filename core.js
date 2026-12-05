@@ -51,24 +51,19 @@ const DEFAULTS = {
   rotateRandom: false,
 };
 
+// 运行时状态。设置项统一放 state.settings（键见上面的 DEFAULTS），
+// 这里只放跟一次播放/一次扫描相关的瞬时数据。
 const state = {
   settings: { ...DEFAULTS },
-  roots: [],
-  hostRoots: [],
-  walls: [],
-  current: null,
-  thumbs: [],
-  sceneReady: false,
-  mediaUrl: null,
-  sceneRunning: false,
-  previewCache: new Map(),
-  gpuPref: null,
-  tab: "wall",
+  hostRoots: [],      // 宿主报告已扫描的壁纸根目录
+  walls: [],          // 当前壁纸库（可能来自快照，也可能是刚扫的）
+  current: null,      // 正在播放的壁纸
+  sceneReady: false,  // 沙箱渲染页是否已就绪
+  sceneRunning: false,// 场景是否在出帧
+  previewCache: new Map(), // wall.id -> 封面 URL
   fps: 0,
-  effectiveDpr: null,
-  webPort: 0,
-  propTypes: {},
-  webInfo: null,
+  effectiveDpr: null, // 性能降档后的实际渲染分辨率
+  webPort: 0,         // 本地 HTTP 服务端口（宿主给的）
 };
 
 const TYPE_LABEL = { scene: "场景", video: "视频", web: "网页", image: "图片", gif: "GIF", application: "应用" };
