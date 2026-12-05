@@ -258,8 +258,14 @@ async function play(wall, attempt = 0) {
   }
 }
 
-function hostAssetUrl(wall, path) {
-  const port = state.webPort;
+// 冷启动时本地服务可能还没起来：用它的地方先 await assetPort() 再拼 URL，
+// 否则第一次会拼出 http://127.0.0.1:0/... 而失败一次
+async function assetPort() {
+  if (state.webPort) return state.webPort;
+  return ensureWebService();
+}
+
+function hostAssetUrl(wall, path, port = state.webPort) {
   if (!port || !wall || !wall.hostId) return "";
   const tail = String(path || "")
     .split("/")
@@ -358,14 +364,11 @@ async function warmVideoTranscode(wall, fileName, originalUrl) {
 
 async function playMedia(wall, kind) {
   const fileName = String(wall.project.file || "");
-  let url;
-  if (wall.hostId) {
-    url = hostAssetUrl(wall, fileName);
-    state.hostMedia = true;
-    if (kind === "video") warmVideoTranscode(wall, fileName, url);
-  } else {
-    throw new Error("缺少宿主壁纸标识");
-  }
+  if (!wall.hostId) throw new Error("缺少宿主壁纸标识");
+  const port = await assetPort();
+  if (!port) throw new Error("本地服务未就绪");
+  const url = hostAssetUrl(wall, fileName, port);
+  if (kind === "video") warmVideoTranscode(wall, fileName, url);
 
   if (kind === "video") {
     const level = volumeLevel();
@@ -501,11 +504,13 @@ function waitSceneBoot() {
 
 async function scenePayload(wall) {
   if (wall.hostId) {
+    const port = await assetPort();
+    if (!port) throw new Error("本地服务未就绪");
     const declared = String(wall.project.file || "");
     let entry = null;
     if (declared.toLowerCase().endsWith(".json")) {
       try {
-        const res = await fetch(hostAssetUrl(wall, declared));
+        const res = await fetch(hostAssetUrl(wall, declared, port));
         if (res.ok) entry = declared;
       } catch {
         entry = null;
@@ -513,7 +518,7 @@ async function scenePayload(wall) {
     }
     let pkgFile = null;
     if (!entry) {
-      const res = await fetch(hostAssetUrl(wall, "scene.pkg"));
+      const res = await fetch(hostAssetUrl(wall, "scene.pkg", port));
       if (!res.ok) throw new Error("缺少 scene.pkg");
       pkgFile = new File([await res.blob()], "scene.pkg");
     }
@@ -532,7 +537,7 @@ async function scenePayload(wall) {
         scripts: !!state.settings.scripts,
         parallax: state.settings.parallax !== false,
         volume: volumeLevel(),
-        webPort: state.webPort || 0,
+        webPort: port || 0,
         quality: state.fallbackQuality
           ? { antiAliasing: false, particles: false, postProcessing: false }
           : { antiAliasing: state.settings.aa, particles: state.settings.particles, postProcessing: state.settings.post },
